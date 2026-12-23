@@ -158,7 +158,7 @@ class Playback {
         if (!local && !source.contains("m3u8"))
             c.addAll(List.of("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"));
         if (offset > 0) c.addAll(List.of("-ss", String.valueOf(offset / 1000.0)));
-        if (loop) c.addAll(List.of("-stream_loop", "-1"));
+        if (loop) c.addAll(List.of("-ignore_loop", "0")); // the GIF reader’s own loop switch
         c.addAll(List.of("-i", source));
         return c;
     }
