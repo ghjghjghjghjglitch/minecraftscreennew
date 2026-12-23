@@ -9,6 +9,20 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - name: Pack video tools
+        working-directory: mine
+        run: |
+          set -e
+          bin=src/main/resources/bin
+          mkdir -p $bin
+          curl -fL -o /tmp/ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip
+          unzip -q /tmp/ffmpeg.zip -d /tmp/ffmpeg
+          cp /tmp/ffmpeg/*/bin/ffmpeg.exe /tmp/ffmpeg/*/bin/ffprobe.exe /tmp/ffmpeg/*/bin/*.dll $bin/
+          curl -fL -o $bin/yt-dlp.exe https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
+          curl -fL -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
+          unzip -q /tmp/deno.zip -d $bin
+          ls $bin > /tmp/files.txt
+          cp /tmp/files.txt $bin/files.txt
       - run: bash ./gradlew build --no-daemon
         working-directory: mine
       - uses: actions/upload-artifact@v4
