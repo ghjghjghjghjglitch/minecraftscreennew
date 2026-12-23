@@ -3,7 +3,7 @@ package com.example.syncscreen;
 import javax.sound.sampled.*;
 import java.io.*;
 import java.net.URI;
-import java.nio.file.Path;
+import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -38,6 +38,32 @@ class Playback {
         thread(this::video);
     }
 
+    private static Path toolDir;
+
+    /** Unpacks the programs packed in the jar (Windows). Null means use the ones installed on PATH. */
+    private static synchronized Path tools() throws IOException {
+        if (toolDir != null) return toolDir;
+        if (!System.getProperty("os.name").startsWith("Windows")) return null;
+        try (InputStream list = Playback.class.getResourceAsStream("/bin/files.txt")) {
+            if (list == null) return null;
+            byte[] names = list.readAllBytes();
+            // A new folder for each different set of files, so updates are unpacked again
+            Path dir = net.neoforged.fml.loading.FMLPaths.GAMEDIR.get()
+                .resolve("syncscreen_tools").resolve(Integer.toHexString(Arrays.hashCode(names)));
+            Files.createDirectories(dir);
+            for (String name : new String(names).split("\\R")) {
+                Path target = dir.resolve(name);
+                if (Files.exists(target)) continue;
+                Path part = dir.resolve(name + ".part");
+                try (InputStream in = Playback.class.getResourceAsStream("/bin/" + name)) {
+                    Files.copy(in, part, StandardCopyOption.REPLACE_EXISTING);
+                }
+                Files.move(part, target);
+            }
+            return toolDir = dir;
+        }
+    }
+
     String takeError() { return error.getAndSet(null); }
 
     synchronized void close() {
@@ -58,7 +84,13 @@ class Playback {
 
     private synchronized Process start(List<String> command) throws IOException {
         if (closed) throw new IOException("closed");
-        Process p = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        List<String> full = new ArrayList<>(command);
+        Path tools = tools();
+        if (tools != null) full.set(0, tools.resolve(full.get(0) + ".exe").toString());
+        ProcessBuilder builder = new ProcessBuilder(full).redirectError(ProcessBuilder.Redirect.DISCARD);
+        // Lets yt-dlp find the bundled deno and ffmpeg
+        if (tools != null) builder.environment().merge("PATH", tools.toString(), (old, dir) -> dir + File.pathSeparator + old);
+        Process p = builder.start();
         processes.add(p);
         return p;
     }
