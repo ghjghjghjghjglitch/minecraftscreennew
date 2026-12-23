@@ -10,7 +10,11 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Decodes one entry with external ffmpeg, ffprobe and yt-dlp processes. */
 class Playback {
     private static final int FPS = 30;
-    final int width, height;
+    volatile int width, height;
+    volatile float screenW, screenH; // size of the picture in blocks
+    private volatile String lastError = "";
+    private record Source(String video, String audio, long duration, long expires) {}
+    private static final Map<String, Source> CACHE = new java.util.concurrent.ConcurrentHashMap<>();
     final AtomicReference<byte[]> frame = new AtomicReference<>();
     private final AtomicReference<String> error = new AtomicReference<>();
     private final List<Process> processes = new ArrayList<>();
@@ -24,9 +28,7 @@ class Playback {
     Playback(PanelEntity panel) {
         this.panel = panel;
         this.url = panel.current().split("\n")[0];
-        int h = 854 * panel.num("height") / panel.num("width");
-        this.height = Math.max(2, Math.min(854, h)) / 2 * 2;
-        this.width = 854;
+        resize(panel.num("width"), panel.num("height"));
         thread(this::video);
     }
 
@@ -36,6 +38,31 @@ class Playback {
         this.width = width;
         this.height = height;
         thread(this::video);
+    }
+
+    private void resize(float w, float h) {
+        screenW = w;
+        screenH = h;
+        width = Math.max(2, Math.round(w >= h ? 854 : 854 * w / h) / 2 * 2);
+        height = Math.max(2, Math.round(w >= h ? 854 * h / w : 854) / 2 * 2);
+    }
+
+    String takeError() { return error.getAndSet(null); }
+
+    synchronized void close() {
+        closed = true;
+        processes.forEach(Process::destroyForcibly);
+    }
+
+    private interface Task { void run() throws Exception; }
+
+    private void thread(Task task) {
+        Thread t = new Thread(() -> {
+            try { task.run(); }
+            catch (Exception e) { if (!closed) error.set(e.getMessage()); }
+        }, "syncscreen");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static Path toolDir;
@@ -64,55 +91,43 @@ class Playback {
         }
     }
 
-    String takeError() { return error.getAndSet(null); }
-
-    synchronized void close() {
-        closed = true;
-        processes.forEach(Process::destroyForcibly);
-    }
-
-    private interface Task { void run() throws Exception; }
-
-    private void thread(Task task) {
-        Thread t = new Thread(() -> {
-            try { task.run(); }
-            catch (Exception e) { if (!closed) error.set(e.getMessage()); }
-        }, "syncscreen");
-        t.setDaemon(true);
-        t.start();
-    }
-
     private synchronized Process start(List<String> command) throws IOException {
         if (closed) throw new IOException("closed");
         List<String> full = new ArrayList<>(command);
         Path tools = tools();
         if (tools != null) full.set(0, tools.resolve(full.get(0) + ".exe").toString());
-        ProcessBuilder builder = new ProcessBuilder(full).redirectError(ProcessBuilder.Redirect.DISCARD);
+        ProcessBuilder builder = new ProcessBuilder(full);
         // Lets yt-dlp find the bundled deno and ffmpeg
         if (tools != null) builder.environment().merge("PATH", tools.toString(), (old, dir) -> dir + File.pathSeparator + old);
         Process p = builder.start();
         processes.add(p);
+        // Keep the last error line so failures can be explained
+        thread(() -> {
+            try (var reader = new BufferedReader(new InputStreamReader(p.getErrorStream()))) {
+                String line;
+                while ((line = reader.readLine()) != null) if (!line.isBlank()) lastError = line;
+            }
+        });
         return p;
     }
 
-    private String firstLine(List<String> command) throws IOException {
-        return new BufferedReader(new InputStreamReader(start(command).getInputStream())).readLine();
+    private List<String> lines(List<String> command) throws IOException {
+        return new BufferedReader(new InputStreamReader(start(command).getInputStream())).lines().toList();
     }
 
-    private String resolve() throws Exception {
+    private Source resolve() throws Exception {
         if (url.startsWith("file:")) {
             local = true;
-            // Thumbnails may wait for the download
-            Path path = null;
             String id = url.substring(5);
+            Path path = null;
             while (!closed && path == null) {
                 var mc = net.minecraft.client.Minecraft.getInstance();
-                var found = mc.submit(() -> ClientMedia.file(id)).join();
+                Path found = mc.submit(() -> ClientMedia.file(id)).join();
                 path = found;
                 if (path == null) Thread.sleep(250);
             }
             if (path == null) throw new IOException("closed");
-            return path.toString();
+            return new Source(path.toString(), path.toString(), 0, 0);
         }
         URI uri = URI.create(url);
         if (!"http".equals(uri.getScheme()) && !"https".equals(uri.getScheme()))
@@ -120,10 +135,19 @@ class Playback {
         String host = String.valueOf(uri.getHost());
         boolean site = List.of("youtube.com", "youtu.be", "vimeo.com", "twitch.tv").stream()
             .anyMatch(d -> host.equals(d) || host.endsWith("." + d));
-        if (!site) return url;
-        String direct = firstLine(List.of("yt-dlp", "--no-playlist", "-f", "b[height<=720]/b", "-g", "--", url));
-        if (direct == null) throw new IOException("yt-dlp could not read that link (try updating it)");
-        return direct;
+        if (!site) return new Source(url, url, 0, 0);
+        Source cached = CACHE.get(url);
+        if (cached != null && cached.expires > System.currentTimeMillis()) return cached;
+        // Segmented (m3u8) streams first: they can jump around long videos
+        List<String> out = lines(List.of("yt-dlp", "--no-playlist", "--no-warnings", "-f",
+            "bv*[height<=720][protocol^=m3u8]+ba[protocol^=m3u8]/b[height<=720][protocol^=m3u8]/bv*[height<=720]+ba/b",
+            "-O", "duration", "-O", "urls", "--", url));
+        if (out.size() < 2) throw new IOException("yt-dlp failed: " + lastError);
+        long length = out.get(0).matches("[0-9.]+") ? (long) (Double.parseDouble(out.get(0)) * 1000) : 0;
+        Source source = new Source(out.get(1), out.get(out.size() > 2 ? 2 : 1), length,
+            System.currentTimeMillis() + 3600_000);
+        CACHE.put(url, source);
+        return source;
     }
 
     private String protocols() { return local ? "file" : "http,https,tcp,tls,crypto"; }
@@ -131,64 +155,108 @@ class Playback {
     private List<String> ffmpeg(String source, long offset, boolean loop) {
         List<String> c = new ArrayList<>(List.of("ffmpeg", "-nostdin", "-loglevel", "error",
             "-protocol_whitelist", protocols()));
+        if (!local && !source.contains("m3u8"))
+            c.addAll(List.of("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"));
         if (offset > 0) c.addAll(List.of("-ss", String.valueOf(offset / 1000.0)));
         if (loop) c.addAll(List.of("-stream_loop", "-1"));
         c.addAll(List.of("-i", source));
         return c;
     }
 
+    private List<String> probe(String source, String entries) throws IOException {
+        return lines(List.of("ffprobe", "-v", "error", "-protocol_whitelist", protocols(),
+            "-select_streams", "v:0", "-show_entries", entries, "-of", "csv=p=0", source));
+    }
+
+    /** Shrinks the picture to the media's shape, staying inside the panel's width and height. */
+    private void autoSize(String source, boolean wholeBlocks) throws IOException {
+        List<String> out = probe(source, "stream=width,height");
+        if (out.isEmpty() || !out.get(0).matches("[0-9]+,[0-9]+.*")) return;
+        String[] size = out.get(0).split(",");
+        float ratio = Float.parseFloat(size[0]) / Math.max(1, Float.parseFloat(size[1]));
+        int maxW = panel.num("width"), maxH = panel.num("height");
+        if (!wholeBlocks) {
+            float w = Math.min(maxW, maxH * ratio);
+            resize(w, w / ratio);
+            return;
+        }
+        int bestW = 1, bestH = 1;
+        double best = Double.MAX_VALUE;
+        for (int w = 1; w <= maxW; w++)
+            for (int h = 1; h <= maxH; h++) {
+                double off = Math.abs(Math.log((double) w / h / ratio));
+                if (off < best - 0.001 || off < best + 0.001 && w * h > bestW * bestH) {
+                    best = off; bestW = w; bestH = h;
+                }
+            }
+        resize(bestW, bestH);
+    }
+
     private void video() throws Exception {
-        String source = resolve();
-        String path = local ? url : String.valueOf(URI.create(url).getPath());
+        Source source = resolve();
+        String path = local ? url : String.valueOf(URI.create(url).getPath()).toLowerCase();
         boolean gif = path.toLowerCase().endsWith(".gif");
         boolean still = Net.isImage(path) && !gif;
         boolean image = still || gif;
         boolean paused = panel != null && panel.flag("paused") && !image;
-        long offset = panel == null || image ? 0 : panel.position();
 
-        if (panel != null && !image) thread(() -> {
-            String s = firstLine(List.of("ffprobe", "-v", "error", "-protocol_whitelist", protocols(),
-                "-show_entries", "format=duration", "-of", "csv=p=0", source));
-            if (s != null && s.matches("[0-9.]+")) duration = (long) (Double.parseDouble(s) * 1000);
-        });
+        if (panel != null && !image) {
+            duration = source.duration;
+            if (duration == 0) thread(() -> {
+                List<String> out = lines(List.of("ffprobe", "-v", "error", "-protocol_whitelist", protocols(),
+                    "-show_entries", "format=duration", "-of", "csv=p=0", source.video));
+                if (!out.isEmpty() && out.get(0).matches("[0-9.]+"))
+                    duration = (long) (Double.parseDouble(out.get(0)) * 1000);
+            });
+        }
         if (Net.isAudio(path)) {
             if (paused || panel == null) frame.set(new byte[width * height * 4]);
-            else audio(source, true);
+            else audio(source.audio, true);
             return;
         }
-        if (panel != null && !paused && !image) thread(() -> audio(source, false));
-
         int fit = panel == null ? 0 : panel.num("fit");
+        if (fit >= 3) autoSize(source.video, fit == 4);
+        if (panel != null && !paused && !image) thread(() -> audio(source.audio, false));
+
         String size = width + ":" + height;
         String filter = switch (fit) {
-            case 1 -> "scale=" + size;
-            case 2 -> "scale=" + size + ":force_original_aspect_ratio=increase,crop=" + size;
+            case 1, 3 -> "scale=" + size;
+            case 2, 4 -> "scale=" + size + ":force_original_aspect_ratio=increase,crop=" + size;
             default -> "scale=" + size + ":force_original_aspect_ratio=decrease,pad=" + size + ":(ow-iw)/2:(oh-ih)/2";
         };
         boolean single = still || paused || panel == null;
-        List<String> c = ffmpeg(source, offset, gif && !single);
-        if (single) c.addAll(List.of("-frames:v", "1"));
-        else filter += ",fps=" + FPS;
-        c.addAll(List.of("-an", "-vf", filter, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"));
+        if (!single) filter += ",fps=" + FPS;
+        String input = source.video;
 
-        long started = System.currentTimeMillis();
-        try (InputStream in = start(c).getInputStream()) {
-            for (long n = 0; !closed; n++) {
-                byte[] data = in.readNBytes(width * height * 4);
-                if (data.length < width * height * 4) {
-                    if (n == 0 && !closed) error.set("Could not load " + url);
-                    return;
+        // Restarts from the current time if a stream drops early
+        for (int attempt = 0; attempt < 3 && !closed; attempt++) {
+            long offset = panel == null || image ? 0 : panel.position();
+            List<String> c = ffmpeg(input, offset, gif && !single);
+            if (single) c.addAll(List.of("-frames:v", "1"));
+            c.addAll(List.of("-an", "-vf", filter, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"));
+            long started = System.currentTimeMillis();
+            long n = 0;
+            try (InputStream in = start(c).getInputStream()) {
+                for (; !closed; n++) {
+                    byte[] data = in.readNBytes(width * height * 4);
+                    if (data.length < width * height * 4) break;
+                    if (gif && !single) {
+                        while (!closed && n * 1000 / FPS > System.currentTimeMillis() - started) Thread.sleep(5);
+                    } else if (!single) {
+                        long time = offset + n * 1000 / FPS;
+                        while (!closed && time > panel.position()) Thread.sleep(5);
+                        if (panel.position() - time > 200) continue; // behind: skip
+                    }
+                    frame.set(data);
                 }
-                if (gif && !single) {
-                    while (!closed && n * 1000 / FPS > System.currentTimeMillis() - started) Thread.sleep(5);
-                } else if (!single) {
-                    long time = offset + n * 1000 / FPS;
-                    while (!closed && time > panel.position()) Thread.sleep(5);
-                    if (panel.position() - time > 200) continue; // behind: skip
-                }
-                frame.set(data);
             }
+            if (closed) return;
+            boolean finished = single ? n > 0 : duration > 0 ? offset + n * 1000 / FPS >= duration - 3000 : n > 0;
+            if (finished) return;
+            CACHE.remove(url); // the link may have expired
+            input = resolve().video;
         }
+        if (!closed) error.set("Could not load " + url + " - " + lastError);
     }
 
     private void audio(String source, boolean visualize) throws Exception {

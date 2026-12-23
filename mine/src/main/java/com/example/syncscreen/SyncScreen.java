@@ -20,7 +20,8 @@ public class SyncScreen {
         DeferredRegister.create(Registries.BLOCK_ENTITY_TYPE, "syncscreen");
 
     static final DeferredBlock<PanelBlock> PANEL = BLOCKS.register("panel",
-        () -> new PanelBlock(BlockBehaviour.Properties.of().strength(1.5f)));
+        () -> new PanelBlock(BlockBehaviour.Properties.of().strength(1.5f).noOcclusion()
+            .lightLevel(s -> s.getValue(PanelBlock.GLOW) * 6)));
     static final DeferredItem<?> PANEL_ITEM = ITEMS.registerSimpleBlockItem("panel", PANEL);
     static final DeferredHolder<BlockEntityType<?>, BlockEntityType<PanelEntity>> PANEL_ENTITY =
         ENTITIES.register("panel", () -> BlockEntityType.Builder.of(PanelEntity::new, PANEL.get()).build(null));

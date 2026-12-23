@@ -1,1 +1,1 @@
-{"variants":{"":{"model":"syncscreen:block/panel"}}}
+{"variants":{"facing=north":{"model":"syncscreen:block/panel"},"facing=east":{"model":"syncscreen:block/panel","y":90},"facing=south":{"model":"syncscreen:block/panel","y":180},"facing=west":{"model":"syncscreen:block/panel","y":270},"facing=up":{"model":"syncscreen:block/panel","x":270},"facing=down":{"model":"syncscreen:block/panel","x":90}}}

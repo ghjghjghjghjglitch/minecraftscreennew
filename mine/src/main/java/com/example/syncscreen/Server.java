@@ -85,7 +85,11 @@ final class Server {
                 panel.data.putString("image", "");
                 panel.restart(panel.position());
             }
-            case "seek" -> panel.restart(panel.position() + n);
+            case "seekto" -> {
+                long end = panel.data.getLong("duration");
+                if (end <= 0) return;
+                panel.restart(Math.max(0, Math.min(n, end - 1000)));
+            }
             case "toggle" -> {
                 if (List.of("repeat", "shuffle", "public").contains(a.text()))
                     panel.data.putBoolean(a.text(), !panel.flag(a.text()));
@@ -100,7 +104,9 @@ final class Server {
         int[] r = switch (key) {
             case "width" -> new int[]{1, 32};
             case "height" -> new int[]{1, 18};
-            case "halign", "valign", "fit" -> new int[]{0, 2};
+            case "halign", "valign", "glow" -> new int[]{0, 2};
+            case "fit" -> new int[]{0, 4};
+            case "sides" -> new int[]{0, 1};
             case "bright" -> new int[]{10, 100};
             case "range" -> new int[]{16, 128};
             case "speed" -> new int[]{50, 200};
@@ -114,6 +120,9 @@ final class Server {
         long position = panel.position();
         panel.data.putInt(key, Math.max(r[0], Math.min(r[1], v)));
         if (List.of("width", "height", "fit", "speed").contains(key)) panel.restart(position);
+        if (key.equals("glow") && panel.getLevel() != null)
+            panel.getLevel().setBlock(panel.getBlockPos(),
+                panel.getBlockState().setValue(PanelBlock.GLOW, panel.num("glow")), 3);
     }
 
     private static void add(PanelEntity panel, String entry) {

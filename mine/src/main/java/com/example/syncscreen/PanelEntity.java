@@ -17,8 +17,8 @@ public class PanelEntity extends BlockEntity {
 
     public PanelEntity(BlockPos pos, BlockState state) {
         super(SyncScreen.PANEL_ENTITY.get(), pos, state);
-        int[] defaults = {5, 3, 1, 0, 100, 64, 100, 80, 4, 32, 0};
-        String[] keys = {"width", "height", "halign", "valign", "bright", "range", "speed", "volume", "min", "max", "fit"};
+        int[] defaults = {5, 3, 1, 1, 100, 64, 100, 80, 4, 32, 3, 0, 0};
+        String[] keys = {"width", "height", "halign", "valign", "bright", "range", "speed", "volume", "min", "max", "fit", "sides", "glow"};
         for (int i = 0; i < keys.length; i++) data.putInt(keys[i], defaults[i]);
     }
 
